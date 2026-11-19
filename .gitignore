@@ -27,3 +27,6 @@ dist-ssr
 *.sw?
 
 .vercel
+
+# Superpowers (brainstorm/sdd scratch)
+.superpowers/
