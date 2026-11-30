@@ -10,19 +10,37 @@ export const SEM_CAT_KEY = '__sem_categoria__'
 
 export interface ReportEntry {
   item: MonthItem
-  year: number
+  year: number         // ano efetivo (no modo 'purchase', o da compra)
   month: MonthPoint['month']
-  monthKey: number     // YYYYMM
-  monthLabel: string   // 'Set/26'
+  monthKey: number     // YYYYMM efetivo
+  monthLabel: string   // 'Set/26' efetivo
+  /** Onde o lançamento está de fato armazenado (usar para gravar/editar). */
+  storedYear: number
+  storedMonth: MonthPoint['month']
 }
 
-export interface ReportRow { id: string; value: number; count: number; tag: ExpenseTag }
+export interface ReportRow {
+  id: string; value: number; count: number; tag: ExpenseTag
+  cardValue: number    // parte paga no cartão
+  cardCount: number
+}
+
+export type ReportDateMode = 'purchase' | 'bill'
+
+export interface ReportOptions {
+  from?: number
+  /** 'bill' = mês da fatura (onde está armazenado); 'purchase' = mês da compra (occurredAt) nos itens de cartão. */
+  mode?: ReportDateMode
+  /** Universo de meses a varrer no modo 'purchase' (compras podem estar na fatura do mês seguinte). */
+  allMonths?: MonthPoint[]
+}
 
 export interface CategoryReport {
   rows: ReportRow[]
   total: number
   semCat: number
   semCatCount: number
+  semCatCard: number
   /** Lançamentos por id de tag (ordenados do mais recente ao mais antigo) e por SEM_CAT_KEY. */
   entries: Record<string, ReportEntry[]>
 }
@@ -41,34 +59,85 @@ export function compareEntries(a: ReportEntry, b: ReportEntry): number {
   return d !== 0 ? d : b.item.value - a.item.value
 }
 
+/** Mês (YYYY-MM) de occurredAt, ou null se ausente/inválido. */
+function purchaseYearMonth(iso?: string): { year: number; mi: number } | null {
+  if (!iso) return null
+  const m = /^(\d{4})-(\d{2})/.exec(iso)
+  if (!m) return null
+  const year = Number(m[1])
+  const mi = Number(m[2]) - 1
+  return mi >= 0 && mi <= 11 ? { year, mi } : null
+}
+
+/** Separa o valor da lista entre cartão e demais formas (Pix/débito etc.). */
+export function splitByPayment(list: ReportEntry[]): { card: number; other: number } {
+  let card = 0
+  let other = 0
+  for (const e of list) {
+    if (e.item.category === 'cards') card += e.item.value
+    else other += e.item.value
+  }
+  return { card, other }
+}
+
 /** Mesmas regras do relatório: ignora receita, anterior a `from` e fatura de cartão sem tag. */
 export function buildCategoryReport(
   months: MonthPoint[],
   tagMap: Record<string, ExpenseTag>,
-  from: number = REPORT_FROM,
+  opts: ReportOptions | number = {},
 ): CategoryReport {
+  const { from = REPORT_FROM, mode = 'bill', allMonths } = typeof opts === 'number' ? { from: opts } : opts
+  const purchase = mode === 'purchase'
+  const allowed = new Set(months.map(m => monthKey(m.year, m.month)))
+  const source = purchase ? (allMonths ?? months) : months
   const entries: Record<string, ReportEntry[]> = {}
-  const sums = new Map<string, number>()
+  const sums = new Map<string, { value: number; cardValue: number; cardCount: number }>()
   let semCat = 0
+  let semCatCard = 0
   let total = 0
-  for (const m of months) {
-    const mk = monthKey(m.year, m.month)
-    if (mk < from) continue
+  for (const m of source) {
+    const storedKey = monthKey(m.year, m.month)
     for (const it of m.items ?? []) {
       if (it.category === 'revenue') continue
       if (it.category === 'cards' && !it.tag) continue
+      let year = m.year
+      let month = m.month
+      let mk = storedKey
+      let label = m.label
+      if (purchase && it.category === 'cards') {
+        const p = purchaseYearMonth(it.occurredAt)
+        if (p) {
+          year = p.year
+          month = MONTHS[p.mi] as MonthPoint['month']
+          mk = p.year * 100 + p.mi + 1
+          label = `${month}/${String(p.year).slice(-2)}`
+        }
+      }
+      if (purchase ? !allowed.has(mk) : false) continue
+      if (mk < from) continue
+      const isCard = it.category === 'cards'
       total += it.value
       const key = it.tag && tagMap[it.tag] ? it.tag : SEM_CAT_KEY
-      if (key === SEM_CAT_KEY) semCat += it.value
-      else sums.set(key, (sums.get(key) ?? 0) + it.value)
-      ;(entries[key] ??= []).push({ item: it, year: m.year, month: m.month, monthKey: mk, monthLabel: m.label })
+      if (key === SEM_CAT_KEY) {
+        semCat += it.value
+        if (isCard) semCatCard += it.value
+      } else {
+        const acc = sums.get(key) ?? { value: 0, cardValue: 0, cardCount: 0 }
+        acc.value += it.value
+        if (isCard) { acc.cardValue += it.value; acc.cardCount += 1 }
+        sums.set(key, acc)
+      }
+      ;(entries[key] ??= []).push({
+        item: it, year, month, monthKey: mk, monthLabel: label,
+        storedYear: m.year, storedMonth: m.month,
+      })
     }
   }
   for (const k of Object.keys(entries)) entries[k].sort(compareEntries)
   const rows = [...sums.entries()]
-    .map(([id, value]) => ({ id, value, count: entries[id].length, tag: tagMap[id] }))
+    .map(([id, a]) => ({ id, value: a.value, count: entries[id].length, tag: tagMap[id], cardValue: a.cardValue, cardCount: a.cardCount }))
     .sort((a, b) => b.value - a.value)
-  return { rows, total, semCat, semCatCount: entries[SEM_CAT_KEY]?.length ?? 0, entries }
+  return { rows, total, semCat, semCatCount: entries[SEM_CAT_KEY]?.length ?? 0, semCatCard, entries }
 }
 
 export type ReportEmptyReason = 'before-start' | 'uncategorized' | 'no-expenses'

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useFinanceStore } from '@/stores/useFinanceStore'
 import { useCategoriesStore } from '@/stores/useCategoriesStore'
 import Card from '@/components/ui/Card'
@@ -10,6 +10,10 @@ import PageHeader from '@/components/ui/PageHeader'
 export default function ReportsPage() {
   const { periodFilter, setPeriodFilter, filteredMonths } = useFinanceStore()
   const months = filteredMonths()
+  const rawMonths = useFinanceStore(s => s.allMonths)
+  const historyCutoff = useFinanceStore(s => s.historyCutoff)
+  const visibleFn = useFinanceStore(s => s.visibleMonths)
+  const allMonths = useMemo(() => visibleFn(), [rawMonths, historyCutoff, visibleFn])
 
   const tags = useCategoriesStore(s => s.tags)
   const addTag = useCategoriesStore(s => s.addTag)
@@ -72,7 +76,7 @@ export default function ReportsPage() {
         </Card>
       )}
 
-      <CategoryReportBlock months={months} />
+      <CategoryReportBlock months={months} allMonths={allMonths} />
     </div>
   )
 }
