@@ -158,3 +158,49 @@ describe('billMonthKey - faturas atrasadas na Pluggy (fechamento estimado)', () 
     ['2026-11-29', '2027-01'],
   ])('compra em %s -> fatura %s', (d, ym) => { expect(at(d)).toBe(ym) })
 })
+
+describe('moeda estrangeira (Pluggy)', () => {
+  it('usa amountInAccountCurrency (BRL) quando a moeda não é BRL', () => {
+    expect(signedValue(tx({ amount: 10, currencyCode: 'USD', amountInAccountCurrency: 52.3 }))).toBe(52.3)
+    expect(signedValue(tx({ amount: 10, currencyCode: 'usd', amountInAccountCurrency: -52.3 }))).toBe(52.3)
+    expect(signedValue(tx({ amount: 10, type: 'CREDIT', currencyCode: 'EUR', amountInAccountCurrency: 60 }))).toBe(-60)
+  })
+  it('mantém amount em BRL, sem moeda, ou sem valor em BRL utilizável', () => {
+    expect(signedValue(tx({ amount: 10, currencyCode: 'BRL', amountInAccountCurrency: 99 }))).toBe(10)
+    expect(signedValue(tx({ amount: 10, amountInAccountCurrency: 99 }))).toBe(10)
+    expect(signedValue(tx({ amount: 10, currencyCode: 'USD', amountInAccountCurrency: null }))).toBe(10)
+    expect(signedValue(tx({ amount: 10, currencyCode: 'USD', amountInAccountCurrency: 0 }))).toBe(10)
+    expect(signedValue(tx({ amount: 10, currencyCode: 'USD', amountInAccountCurrency: Number.NaN }))).toBe(10)
+  })
+  it('isIgnored usa o mesmo valor base', () => {
+    expect(isIgnored(tx({ amount: 0, currencyCode: 'USD', amountInAccountCurrency: 52.3 }))).toBe(false)
+    expect(isIgnored(tx({ amount: 0, currencyCode: 'USD', amountInAccountCurrency: 0 }))).toBe(true)
+    expect(isIgnored(tx({ amount: 5, currencyCode: 'USD', amountInAccountCurrency: 0 }))).toBe(false)
+  })
+})
+
+describe('billMonthKey - cobranças geradas no fechamento (anuidade, tarifa, cashback, parcela >= 2)', () => {
+  // Última fatura conhecida fechou 30/10 (vence 11/11); fechamento estimado de Nov = 28/11.
+  const bills = new Map([['b', { id: 'b', dueDate: '2026-11-11', billClosingDate: '2026-10-30' }]])
+  const caixa = { closeDate: '2026-11-30', dueDate: '2026-11-11' }
+  const at = (d: string, over: Partial<PluggyTx> = {}) => billMonthKey(tx({ date: `${d}T15:00:00.000Z`, ...over }), bills, caixa)
+  it('compra comum de 01/12 continua indo para Jan', () => {
+    expect(at('2026-12-01')).toBe('2027-01')
+    expect(at('2026-12-01', { description: 'MERCADO BOM' })).toBe('2027-01')
+    expect(at('2026-12-01', { creditCardMetadata: { installmentNumber: 1, totalInstallments: 3 } })).toBe('2027-01')
+  })
+  it.each([
+    ['anuidade', { description: 'ANUIDADE DIFERENCIADA TIT' }],
+    ['tarifa', { description: 'TARIFA MENSAL' }],
+    ['cashback', { description: 'CASHBACK ANUIDADE GASTOS TIT' }],
+    ['parcela 2', { description: 'PAGUE MENOS', creditCardMetadata: { installmentNumber: 2, totalInstallments: 2 } }],
+  ])('%s de 01/12 vai para Dez', (_n, over) => {
+    expect(at('2026-12-01', over as Partial<PluggyTx>)).toBe('2026-12')
+  })
+  it('o deslocamento é só de 5 dias: cobrança comum depois disso volta a ir para Jan', () => {
+    expect(at('2026-12-04', { description: 'ANUIDADE' })).toBe('2027-01')
+  })
+  it('com billId resolvido nada muda', () => {
+    expect(at('2026-12-01', { description: 'ANUIDADE', creditCardMetadata: { billId: 'b' } })).toBe('2026-11')
+  })
+})

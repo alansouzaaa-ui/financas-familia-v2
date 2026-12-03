@@ -154,9 +154,11 @@ export default function CardsPage() {
           defaultYear={year}
           defaultMonth={month}
           onClose={() => setImportCard(null)}
-          onImported={(y, m, n) => {
+          onImported={(y, m, n, removed) => {
             setYear(y); setMonth(m); setOpenId(importCard.id)
-            setToast(`${n} ${n === 1 ? 'lançamento importado' : 'lançamentos importados'}`)
+            const imported = n > 0 ? `${n} ${n === 1 ? 'lançamento importado' : 'lançamentos importados'}` : ''
+            const gone = removed > 0 ? `${removed} ${removed === 1 ? 'lançamento do banco removido' : 'lançamentos do banco removidos'}` : ''
+            setToast([imported, gone].filter(Boolean).join(' · '))
           }}
         />
       )}

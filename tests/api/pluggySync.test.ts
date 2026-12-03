@@ -439,3 +439,66 @@ describe('applyPluggySync - pulos reversíveis (data inicial / PDF)', () => {
     expect(runC(b.payload, b.state, [t1]).counts).toEqual({ created: 0, updated: 0, moved: 0, removed: 0, skippedDuplicates: 0 })
   })
 })
+
+describe('applyPluggySync - regressão: PDF já importado e itens removidos pela importação', () => {
+  const bills = [{ id: 'b', dueDate: '2026-11-11', billClosingDate: '2026-10-30' }]
+  const caixa = { ...acct, closeDate: '2026-11-30', dueDate: '2026-11-11' }
+  const runC = (p: SyncPayload, s: PluggyState, txs: PluggyTx[]) =>
+    applyPluggySync(p, s, [{ account: caixa, transactions: txs, bills, windowFrom: '2026-10-04' }], { now: NOW, cardDueDays: {} })
+  const imp = (id: string, description: string, value: number, d: string): MonthItem => ({
+    id, description, value, category: 'cards', isPaid: false, cardId: 'card-alan', source: 'import', occurredAt: `${d}T12:00:00.000Z`,
+  })
+  const rec = (m: 'Dez' | 'Jan', year: number, its: MonthItem[]) =>
+    ({ month: m, year, revenue: 0, fixedCosts: 0, loans: 0, cards: 0, variableCosts: 0, source: 'manual' as const, items: its })
+
+  it('PDF de Dez já importado + sync com as cobranças de 01/12: nada novo em Dez nem Jan', () => {
+    const p: SyncPayload = {
+      ...pay(),
+      manual_months: [rec('Dez', 2026, [
+        imp('i1', 'ANUIDADE DIFERENCIADA TIT (08/12)', 17.25, '2026-12-01'),
+        imp('i2', 'PAGUE MENOS (02/02)', 59.78, '2026-08-07'),
+        imp('i3', 'CASHBACK ANUIDADE GASTOS TIT', -8.62, '2026-12-01'),
+      ]), rec('Jan', 2027, [])],
+    }
+    const txs = [
+      tx({ id: 'an', description: 'ANUIDADE DIFERENCIADA TIT', amount: 17.25, date: '2026-12-01T15:00:00.000Z', creditCardMetadata: { installmentNumber: 8, totalInstallments: 12 } }),
+      tx({ id: 'pm', description: 'PAGUE MENOS', amount: 59.78, date: '2026-12-01T15:00:00.000Z', creditCardMetadata: { installmentNumber: 2, totalInstallments: 2 } }),
+      tx({ id: 'cb', description: 'CASHBACK ANUIDADE GASTOS TIT', amount: 8.62, date: '2026-12-01T15:00:00.000Z' }),
+    ]
+    const a = runC(p, st({ accounts: [caixa] }), txs)
+    expect(a.counts.created).toBe(0)
+    expect(items(a.payload).map(i => i.id).sort()).toEqual(['i1', 'i2', 'i3'])
+    expect(a.payload.manual_months.find(m => m.month === 'Jan')!.items).toEqual([])
+    const b = runC(a.payload, a.state, txs)
+    expect(b.counts).toEqual({ created: 0, updated: 0, moved: 0, removed: 0, skippedDuplicates: 0 })
+  })
+
+  it('itens do banco removidos pela importação do PDF não são recriados, nem pendente que vira POSTED com id novo', () => {
+    const t = tx({ id: 'pend', description: 'POSTO X', amount: 80, date: '2026-11-20T15:00:00.000Z', status: 'PENDING' })
+    const a = runC(pay([], 'Dez'), st({ accounts: [caixa] }), [t])
+    expect(a.counts.created).toBe(1)
+    const itemId = a.state.seen.pend.appItemId!
+    // importação do PDF removeu o item do banco e criou o seu próprio
+    const afterImport: SyncPayload = { ...a.payload, manual_months: [rec('Dez', 2026, [imp('i1', 'POSTO X', 80, '2026-11-20')])] }
+    expect(find2(afterImport, itemId)).toBe(false)
+    const same = runC(afterImport, a.state, [t])
+    expect(same.counts.created).toBe(0)
+    const posted = tx({ id: 'post', description: 'POSTO X', amount: 80, date: '2026-11-21T15:00:00.000Z', status: 'POSTED' })
+    const b = runC(afterImport, a.state, [posted])
+    expect(b.counts.created).toBe(0)
+    expect(items(b.payload).map(i => i.id)).toEqual(['i1'])
+    const c = runC(b.payload, b.state, [posted])
+    expect(c.counts.created).toBe(0)
+    expect(items(c.payload).map(i => i.id)).toEqual(['i1'])
+  })
+
+  it('item do banco removido sem PDF correspondente em outro mês também não volta (pendente -> POSTED novo id)', () => {
+    const t = tx({ id: 'pend', amount: 80, status: 'PENDING' })
+    const a = runC(pay([], 'Dez'), st({ accounts: [caixa] }), [t])
+    const emptied = { ...a.payload, manual_months: a.payload.manual_months.map(m => ({ ...m, items: [] })) }
+    const b = runC(emptied, a.state, [tx({ id: 'post', amount: 80, status: 'POSTED', date: '2026-11-06T15:00:00.000Z' })])
+    expect(b.counts.created).toBe(0)
+    expect(items(b.payload)).toHaveLength(0)
+  })
+})
+const find2 = (p: SyncPayload, id: string) => p.manual_months.some(m => (m.items ?? []).some(i => i.id === id))

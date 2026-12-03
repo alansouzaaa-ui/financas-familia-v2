@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useFinanceStore } from '@/stores/useFinanceStore'
 import { useCategoriesStore } from '@/stores/useCategoriesStore'
 import { fmt } from '@/lib/formatters'
 import {
-  buildDrafts, reconcile, draftsToItems,
-  type DraftLine, type Extraction,
+  buildDrafts, reconcile, draftsToItems, bankLeftovers, projectedInvoiceTotal,
+  type DraftLine, type Extraction, type LocatedItem,
 } from '@/lib/invoiceImport'
 import type { MonthAbbr, MonthItem } from '@/types/finance'
 
@@ -27,7 +28,7 @@ interface Props {
   defaultYear: number
   defaultMonth: MonthAbbr
   onClose: () => void
-  onImported: (year: number, month: MonthAbbr, count: number) => void
+  onImported: (year: number, month: MonthAbbr, count: number, removed: number) => void
 }
 
 type Step = 'pick' | 'loading' | 'error' | 'review'
@@ -40,6 +41,10 @@ function fmtDateBR(iso: string | null): string {
 function fmtDM(iso: string): string {
   const m = /^\d{4}-(\d{2})-(\d{2})/.exec(iso)
   return m ? `${m[2]}/${m[1]}` : iso
+}
+
+function locate(months: { year: number; month: MonthAbbr; items?: MonthItem[] }[]): LocatedItem[] {
+  return months.flatMap(r => (r.items ?? []).filter((i): i is MonthItem => !!i).map(item => ({ item, year: r.year, month: r.month })))
 }
 
 function readBase64(file: File): Promise<string> {
@@ -58,6 +63,7 @@ function readBase64(file: File): Promise<string> {
 export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defaultMonth, onClose, onImported }: Props) {
   const allMonths = useFinanceStore(s => s.allMonths)
   const upsertItem = useFinanceStore(s => s.upsertItem)
+  const removeItem = useFinanceStore(s => s.removeItem)
   const tags = useCategoriesStore(s => s.tags)
 
   const [step, setStep] = useState<Step>('pick')
@@ -66,6 +72,8 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
   const [drafts, setDrafts] = useState<DraftLine[]>([])
   const [month, setMonth] = useState<MonthAbbr>(defaultMonth)
   const [year, setYear] = useState<number>(defaultYear)
+  // Escolhas do usuário nas sobras do banco (id -> remover?). Sem escolha vale o padrão.
+  const [removeChoice, setRemoveChoice] = useState<Record<string, boolean>>({})
   const abortRef = useRef<AbortController | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -105,9 +113,12 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
         const idx = Number(due[2]) - 1
         if (idx >= 0 && idx < 12) { ty = Number(due[1]); tm = MONTHS[idx].value }
       }
-      const existing = allMonths.flatMap(r => r.items ?? []).filter((i): i is MonthItem => !!i)
+      // Lê o estado mais recente (a fatura pode ter sido sincronizada durante a leitura do PDF).
+      const located = locate(useFinanceStore.getState().allMonths)
+      const existing = located.map(l => l.item)
       setExtraction(ex)
-      setDrafts(buildDrafts(ex, { cardId, fallbackYear: ty, existing }))
+      setDrafts(buildDrafts(ex, { cardId, fallbackYear: ty, existing, located, target: { year: ty, month: tm } }))
+      setRemoveChoice({})
       setYear(ty); setMonth(tm)
       setStep('review')
     } catch (e) {
@@ -132,8 +143,19 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
     ),
     [drafts, extraction],
   )
-  const selected = drafts.filter(d => d.include && (d.status === 'new' || d.status === 'duplicate'))
+  const selected = drafts.filter(d => d.include && (d.status === 'new' || d.status === 'replace' || d.status === 'duplicate'))
   const selectedSum = Math.round(selected.reduce((s, d) => s + d.value, 0) * 100) / 100
+
+  const located = useMemo(() => locate(allMonths), [allMonths])
+  const leftovers = useMemo(
+    () => (step === 'review' ? bankLeftovers(drafts, located, { cardId, year, month }) : []),
+    [step, drafts, located, cardId, year, month],
+  )
+  // Com o total do PDF não conferindo, nada é removido por padrão.
+  const removeOn = (l: { itemId: string; defaultRemove: boolean }) => removeChoice[l.itemId] ?? (check.ok && l.defaultRemove)
+  const removing = leftovers.filter(removeOn)
+  const projected = projectedInvoiceTotal(drafts, located, { cardId, year, month, removeIds: removing.map(l => l.itemId) })
+  const projectedDiff = extraction?.totalAmount != null ? Math.round((projected - extraction.totalAmount) * 100) / 100 : null
 
   const sorted = useMemo(
     () => [...drafts.filter(d => d.status !== 'ignored'), ...drafts.filter(d => d.status === 'ignored')],
@@ -142,12 +164,17 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
   const tagMap = useMemo(() => Object.fromEntries(tags.map(t => [t.id, t])), [tags])
 
   function doImport() {
-    if (selected.length === 0) return
+    if (selected.length === 0 && removing.length === 0) return
     const mIdx = MONTHS.findIndex(m => m.value === month)
     const monthKey = `${year}-${String(mIdx + 1).padStart(2, '0')}`
     const items = draftsToItems(drafts, cardId, monthKey)
+    // removeItem registra o tombstone: o sync do banco não recria o lançamento.
+    for (const d of drafts) {
+      if (d.include && d.status === 'replace' && d.replaces) removeItem(d.replaces.year, d.replaces.month, d.replaces.itemId)
+    }
+    removing.forEach(l => removeItem(l.year, l.month, l.itemId))
     items.forEach(it => upsertItem(year, month, it))
-    onImported(year, month, items.length)
+    onImported(year, month, items.length, removing.length)
     onClose()
   }
 
@@ -159,8 +186,9 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
 
   const selectCls = 'px-2.5 py-2 text-[13px] bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded-[8px] outline-none focus:border-[var(--color-text-primary)]'
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+  // Portal: fora do <main>, senão o menu inferior do celular cobre os botões.
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="fixed inset-0 bg-black/50" onClick={step === 'loading' ? undefined : onClose} />
       <div className="relative w-full sm:max-w-[760px] bg-[var(--color-surface)] border border-[var(--color-border)] rounded-t-2xl sm:rounded-2xl shadow-2xl max-h-[92vh] flex flex-col animate-slide-up overflow-hidden">
         {/* Header */}
@@ -266,6 +294,9 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
                       {d.status === 'duplicate' && (
                         <span className="inline-block text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--color-chart-amber)]/[0.15] text-[var(--color-chart-amber)]" title={d.reason}>possível duplicata</span>
                       )}
+                      {d.status === 'replace' && (
+                        <span className="inline-block text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--color-primary)]/[0.15] text-[var(--color-primary)]" title={d.reason}>substitui o do banco</span>
+                      )}
                       {d.status === 'already-imported' && (
                         <span className="inline-block text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--color-surface-2)] text-[var(--color-text-muted)]" title={d.reason}>já importado</span>
                       )}
@@ -290,6 +321,28 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
               })}
             </div>
 
+            {leftovers.length > 0 && (
+              <div className="px-5 py-3 flex-shrink-0 border-b border-[var(--color-border)] max-h-[28vh] overflow-auto">
+                <div className="text-[12.5px] font-semibold">Lançamentos do banco que não estão nesta fatura</div>
+                <p className="text-[12px] text-[var(--color-text-muted)] mb-1.5">Marcados serão removidos para a fatura ficar igual ao PDF.</p>
+                {leftovers.map(l => (
+                  <label key={l.itemId} className="flex items-center gap-2 py-1 text-[13px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={removeOn(l)}
+                      onChange={e => setRemoveChoice(c => ({ ...c, [l.itemId]: e.target.checked }))}
+                      className="w-4 h-4 flex-shrink-0"
+                      aria-label={`Remover ${l.description}`}
+                    />
+                    <span className="font-mono text-[12px] text-[var(--color-text-muted)] w-[40px] flex-shrink-0">{l.date ? fmtDM(l.date) : '—'}</span>
+                    <span className="flex-1 min-w-0 truncate" title={l.description}>{l.description}</span>
+                    <span className="font-mono font-semibold whitespace-nowrap">{fmt(l.value)}</span>
+                    <span className="text-[11px] text-[var(--color-text-muted)] w-[52px] text-right">remover</span>
+                  </label>
+                ))}
+              </div>
+            )}
+
             {/* Conferência + ações */}
             <div className="px-5 py-4 flex-shrink-0 flex flex-col gap-3">
               <div className="text-[12.5px] flex flex-col gap-1">
@@ -301,6 +354,14 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
                     ? <span className="pos font-medium">✓ Confere</span>
                     : <span className="font-medium text-[var(--color-chart-amber)]">Diferença de {fmt(Math.abs(check.diff ?? 0))}</span>)}
                 </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                  <span className="text-[var(--color-text-muted)]">
+                    Fatura no app depois de importar: <span className="font-mono">{fmt(projected)}</span>
+                  </span>
+                  {projectedDiff != null && Math.abs(projectedDiff) > 0.02 && (
+                    <span className="font-medium text-[var(--color-chart-amber)]">Diferença de {fmt(Math.abs(projectedDiff))} em relação ao PDF</span>
+                  )}
+                </div>
                 <div className="text-[var(--color-text-muted)]">
                   {selected.length} {selected.length === 1 ? 'lançamento será importado' : 'lançamentos serão importados'} · <span className="font-mono">{fmt(selectedSum)}</span>
                 </div>
@@ -311,16 +372,19 @@ export default function ImportInvoiceModal({ cardId, cardName, defaultYear, defa
                 </button>
                 <button
                   onClick={doImport}
-                  disabled={selected.length === 0}
+                  disabled={selected.length === 0 && removing.length === 0}
                   className="flex-1 py-2.5 rounded-[10px] text-[14px] font-semibold bg-[var(--color-primary)] text-white disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
                 >
-                  Importar {selected.length} {selected.length === 1 ? 'lançamento' : 'lançamentos'}
+                  {selected.length === 0 && removing.length > 0
+                    ? `Remover ${removing.length} ${removing.length === 1 ? 'lançamento do banco' : 'lançamentos do banco'}`
+                    : `Importar ${selected.length} ${selected.length === 1 ? 'lançamento' : 'lançamentos'}${removing.length > 0 ? ` e remover ${removing.length}` : ''}`}
                 </button>
               </div>
             </div>
           </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }
